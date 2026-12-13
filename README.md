@@ -14,8 +14,19 @@ vectors; this project is the first step towards proper ones.
   `<AMS2>\ams2-dlss-mv\snap_NNN.bin`.
   - **Ctrl+Shift+M** takes a capture. One is also taken every 60 s (at most 5)
     in case the key is missed.
+  - Each constant buffer bind also records what the bound slice held at that
+    moment (up to 4 KB per slice), read from the buffer's last Map. Buffers
+    over 64 KB aren't recorded on Map.
 - `tools/analyse_snap.py`: reads a capture and lists camera-matrix candidates.
-  `python -I tools/analyse_snap.py <snap.bin> [--dump BUFHANDLE]`
+  `python -I tools/analyse_snap.py <snap.bin> [--dump BUFHANDLE] [--dsv=HANDLE] [--rows=N]`
+  - `--dsv=` picks the depth buffer (hex handle) instead of the largest one;
+    `--rows=` sets how many candidates are listed (60 by default).
+  - Older captures (recon v1) still read.
+- `tools/toggle-nr.ps1`: turns DLSS 5 (dlss5-bridge + neural rendering) on or
+  off while AMS2 runs, by switching `stage=` in `dlss5-bridge.cfg` (3 = on,
+  0 = off); the bridge re-reads it about once a second.
+  `powershell -File tools\toggle-nr.ps1 [toggle|on|off]`. It expects AMS2 in
+  Steam's default folder: edit `$cfg` at the top if yours is elsewhere.
 
 ## Build
 
