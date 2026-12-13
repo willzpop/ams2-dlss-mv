@@ -10,6 +10,7 @@
 // (at most 5) in case the hotkey is missed.
 
 #define NOMINMAX
+#define _CRT_SECURE_NO_WARNINGS
 #include <Windows.h>
 #include <cstdio>
 #include <cstring>
@@ -48,6 +49,7 @@ struct map_info { void *data; uint64_t offset; uint64_t size; };
 struct res_info { bool is_cb; uint64_t size; };
 
 std::unordered_map<uint64_t, map_info> g_maps;
+std::unordered_map<uint64_t, uint8_t *> g_last_ptr; // last Map pointer of each buffer (start of buffer)
 std::unordered_map<uint64_t, res_info> g_res;
 std::unordered_set<uint64_t> g_described;
 
@@ -77,6 +79,14 @@ template <typename T> void put(const T &v) { const uint8_t *p = reinterpret_cast
 void put_bytes(const void *p, size_t n) { const uint8_t *b = static_cast<const uint8_t *>(p); g_buf.insert(g_buf.end(), b, b + n); }
 
 bool capturing() { return g_capture_frames_left > 0; }
+
+// Reads from a buffer's last Map pointer, which may already be unmapped: guarded.
+bool safe_copy(void *dst, const uint8_t *src, size_t n)
+{
+	__try { memcpy(dst, src, n); return true; }
+	__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+uint32_t g_read_fail = 0;
 
 res_info get_res(device *dev, resource r)
 {
@@ -120,6 +130,7 @@ void on_map(device *dev, resource r, uint64_t offset, uint64_t size, map_access 
 	++s_maps;
 	if (access == map_access::read_only || data == nullptr || *data == nullptr) return;
 	g_maps[r.handle] = { *data, offset, size };
+	g_last_ptr[r.handle] = static_cast<uint8_t *>(*data) - offset;
 }
 
 void on_unmap(device *dev, resource r)
@@ -129,7 +140,7 @@ void on_unmap(device *dev, resource r)
 	if (it == g_maps.end()) return;
 	const map_info mi = it->second;
 	g_maps.erase(it);
-	record_cb(dev, r, mi.data, mi.offset, mi.size);
+	if (get_res(dev, r).size <= 65536) record_cb(dev, r, mi.data, mi.offset, mi.size);
 }
 
 bool on_update_buffer(device *dev, const void *data, resource r, uint64_t offset, uint64_t size)
@@ -145,12 +156,27 @@ void on_push_descriptors(command_list *cmd, shader_stage stages, pipeline_layout
 	if (u.type != descriptor_type::constant_buffer) return;
 	std::lock_guard<std::mutex> l(g_lock);
 	if (!capturing()) return;
-	put(R_BIND_CB); put(static_cast<uint32_t>(stages)); put(param); put(u.binding); put(u.count);
+	device *dev = cmd->get_device();
 	const buffer_range *b = static_cast<const buffer_range *>(u.descriptors);
+	for (uint32_t i = 0; i < u.count; ++i) if (b[i].buffer.handle) describe(dev, b[i].buffer);
+	put(R_BIND_CB); put(static_cast<uint32_t>(stages)); put(param); put(u.binding); put(u.count);
+	for (uint32_t i = 0; i < u.count; ++i) { put(b[i].buffer.handle); put(b[i].offset); put(b[i].size); }
+	// the contents of each bound slice, read now (the game wrote them before binding)
+	static std::vector<uint8_t> tmp;
 	for (uint32_t i = 0; i < u.count; ++i)
 	{
-		put(b[i].buffer.handle); put(b[i].offset); put(b[i].size);
-		if (b[i].buffer.handle) describe(cmd->get_device(), b[i].buffer);
+		if (!b[i].buffer.handle) continue;
+		auto it = g_last_ptr.find(b[i].buffer.handle);
+		if (it == g_last_ptr.end()) continue;
+		const res_info ri = get_res(dev, b[i].buffer);
+		uint64_t off = b[i].offset, n = b[i].size;
+		if (n == UINT64_MAX || n == 0) n = ri.size - off;
+		if (n > 4096) n = 4096;
+		if (off + n > ri.size) continue;
+		tmp.resize(static_cast<size_t>(n));
+		if (!safe_copy(tmp.data(), it->second + off, tmp.size())) { ++g_read_fail; continue; }
+		put(R_CB_WRITE); put(b[i].buffer.handle); put(static_cast<uint32_t>(off)); put(static_cast<uint32_t>(n));
+		put_bytes(tmp.data(), tmp.size());
 	}
 }
 
@@ -160,14 +186,16 @@ void on_bind_rtds(command_list *cmd, uint32_t count, const resource_view *rtvs, 
 	device *dev = cmd->get_device();
 	g_cur_dsv = dsv.handle ? dev->get_resource_from_view(dsv).handle : 0;
 	if (!capturing()) return;
-	put(R_BIND_RTDS); put(count);
-	for (uint32_t i = 0; i < count; ++i)
+	uint64_t rt[8] = {};
+	for (uint32_t i = 0; i < count && i < 8; ++i)
 	{
-		const resource r = rtvs[i].handle ? dev->get_resource_from_view(rtvs[i]) : resource{ 0 };
-		put(r.handle); describe(dev, r);
+		rt[i] = rtvs[i].handle ? dev->get_resource_from_view(rtvs[i]).handle : 0;
+		describe(dev, resource{ rt[i] });
 	}
-	put(g_cur_dsv);
 	describe(dev, resource{ g_cur_dsv });
+	put(R_BIND_RTDS); put(count);
+	for (uint32_t i = 0; i < count; ++i) put(i < 8 ? rt[i] : uint64_t(0));
+	put(g_cur_dsv);
 }
 
 void on_viewports(command_list *, uint32_t first, uint32_t count, const viewport *vps)
@@ -217,7 +245,8 @@ void flush_snapshot()
 	const std::wstring path = g_dir + name;
 	FILE *f = _wfopen(path.c_str(), L"wb");
 	if (f) { fwrite("AMS2SNP1", 1, 8, f); fwrite(g_buf.data(), 1, g_buf.size(), f); fclose(f); }
-	logf("snapshot %d written: %zu bytes", g_snap_index, g_buf.size());
+	logf("snapshot %d written: %zu bytes (%u slice reads failed)", g_snap_index, g_buf.size(), g_read_fail);
+	g_read_fail = 0;
 	++g_snap_index;
 	g_buf.clear(); g_buf.shrink_to_fit();
 	g_described.clear();

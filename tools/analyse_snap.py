@@ -16,6 +16,15 @@ def parse(path):
     def rd(fmt):
         nonlocal p
         v = struct.unpack_from(fmt, data, p); p += struct.calcsize(fmt); return v
+    def inline_desc(handle):
+        # recon v1 wrote a RES_DESC record in the middle of RTDS/BINDCB records,
+        # right after the handle it describes. Detect and consume it.
+        nonlocal p
+        if handle and p + 12 <= len(data) and struct.unpack_from('<I', data, p)[0] == R_RES_DESC \
+                and struct.unpack_from('<Q', data, p + 4)[0] == handle:
+            p += 4
+            res, ty, w, h, fmt, smp, usage, bsz = rd('<QIIIIIIQ')
+            out.append(('desc', res, dict(type=ty, w=w, h=h, fmt=fmt, samples=smp, usage=usage, size=bsz)))
     while p < len(data):
         (t,) = rd('<I')
         if t == R_CB_WRITE:
@@ -23,10 +32,15 @@ def parse(path):
             out.append(('cb', res, off, b))
         elif t == R_BIND_CB:
             stages, param, binding, count = rd('<IIII')
-            bufs = [rd('<QQQ') for _ in range(count)]
+            bufs = []
+            for _ in range(count):
+                bufs.append(rd('<QQQ')); inline_desc(bufs[-1][0])
             out.append(('bindcb', stages, param, binding, bufs))
         elif t == R_BIND_RTDS:
-            (count,) = rd('<I'); rtv = [rd('<Q')[0] for _ in range(count)]; (dsv,) = rd('<Q')
+            (count,) = rd('<I'); rtv = []
+            for _ in range(count):
+                rtv.append(rd('<Q')[0]); inline_desc(rtv[-1])
+            (dsv,) = rd('<Q')
             out.append(('rtds', rtv, dsv))
         elif t == R_VIEWPORTS:
             first, count = rd('<II'); vps = [rd('<6f') for _ in range(count)]
@@ -134,8 +148,10 @@ def main():
             print(f'   viewport {vp} on DSV {h:x}: {n} draws')
 
     # Track CB contents and bindings; for draws on the biggest DSV, collect matrices in bound CBs.
-    big = max((h for h in descs if descs[h]['type'] != 0 and descs[h]['w'] * descs[h]['h'] > 0 and (descs[h]['usage'] & 0x30)),
+    forced = [a for a in sys.argv[2:] if a.startswith('--dsv=')]
+    big = int(forced[0][6:], 16) if forced else max((h for h in descs if descs[h]['type'] != 0 and descs[h]['w'] * descs[h]['h'] > 0 and (descs[h]['usage'] & 0x30)),
               key=lambda h: descs[h]['w'] * descs[h]['h'], default=None)
+    if forced: pass
     print(f'\nlargest depth-stencil: {big and hex(big)} {fmt_tex(big) if big else ""}')
 
     for fi, fr in enumerate(frames):
@@ -147,11 +163,7 @@ def main():
         for r in fr:
             if r[0] == 'cb':
                 _, res, off, b = r
-                buf = bytearray(contents.get(res, b''))
-                if len(buf) < off + len(b):
-                    buf.extend(b'\0' * (off + len(b) - len(buf)))
-                buf[off:off + len(b)] = b
-                contents[res] = bytes(buf)
+                contents[(res, off)] = b
             elif r[0] == 'bindcb':
                 _, stages, param, binding, bufs = r
                 for i, (res, o, s) in enumerate(bufs):
@@ -163,11 +175,10 @@ def main():
             elif r[0] == 'draw' and cur == big:
                 main_draws += 1
                 for (stages, slot), (res, o, s) in binds.items():
-                    b = contents.get(res)
+                    b = contents.get((res, o if o != 2 ** 64 - 1 else 0))
                     if not b:
                         continue
-                    base = 0 if o in (0, 2 ** 64 - 1) else o * 16  # D3D11.1 offsets are in 16-byte constants
-                    end = min(len(b), base + (s * 16 if s not in (0, 2 ** 64 - 1) else len(b)))
+                    base, end = 0, len(b)
                     for mo in range(base, end - 63, 16):
                         m = mat_at(b, mo)
                         if not m:
@@ -181,7 +192,7 @@ def main():
             vals = Counter(v for _, v in lst)
             rows.append((key, lst[0][0], len(lst), len(vals), lst[0][1]))
         rows.sort(key=lambda x: (x[3] != 1, -x[2]))
-        for (stages, slot, res, mo, vp), lab, n, nv, v in rows[:40]:
+        for (stages, slot, res, mo, vp), lab, n, nv, v in rows[:int(next((a[7:] for a in sys.argv if a.startswith('--rows=')), 60))]:
             print(f'  stage{stages:#x} slot{slot} cb {res:x} +{mo:4d} vp={vp} draws={n} distinct={nv}  {" | ".join(lab)}')
             if nv == 1:
                 for i in range(4):
