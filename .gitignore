@@ -8,3 +8,5 @@ build/
 .vs/
 *.bin
 __pycache__/
+launcher/*.exe
+launcher/my-presets.ini

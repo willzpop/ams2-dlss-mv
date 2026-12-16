@@ -6,6 +6,11 @@
 // <AMS2>\dlss5-bridge.cfg (0 = off, anything else = on), which the bridge
 // re-reads about once a second.
 //
+// The bridge only hooks ReShade if stage isn't 0 when it loads ("not registering
+// for ReShade events: stage=0"), and then no later toggle works. This add-on loads
+// first (alphabetical order), so if NR was left off it writes stage=3 at load and
+// puts 0 back at the first present, once the bridge has hooked in.
+//
 // Settings: <AMS2>\ams2-nr-hotkey.ini, re-read about once a second:
 //   [hotkey]
 //   Hotkey=Ctrl+Shift+N   ; toggles on/off
@@ -13,6 +18,9 @@
 //   HotkeyOff=            ; optional: straight to off
 //   OsdSeconds=2          ; 0 = no on-screen text
 //   OnStage=3             ; stage= written for "on"
+//   [antialiasing]        ; AMS2's own AA for NR on / NR off (see aa_profile.h)
+// AMS2 only reads its AA settings at launch, so after a switch they apply from the
+// next start. They are written at each switch and again when the game closes.
 // Log: ReShade.log (lines start with "AMS2 NR Hotkey").
 //
 // Cost per frame: a handful of GetAsyncKeyState calls in the present event.
@@ -24,6 +32,7 @@
 #include <string>
 #include "reshade.hpp"
 #include "hotkey_text.h"
+#include "aa_profile.h"
 #define OSD_CLASS_NAME L"ams2_nr_osd"
 #include "osd.h"
 
@@ -37,6 +46,8 @@ namespace
 {
 std::wstring g_dir;          // game folder (ends with '\')
 std::wstring g_ini, g_cfg;
+std::wstring g_gfx;          // AMS2's graphicsconfigdx11.xml
+bool g_launchNr = false;     // NR state the game was started with = AA settings in use
 FILETIME g_iniTime = {};
 DWORD g_lastCheck = 0;
 bool g_iniLoaded = false;
@@ -47,6 +58,7 @@ HotkeyDef g_hkOff = {0, false, false, false};
 bool g_downToggle = false, g_downOn = false, g_downOff = false;
 double g_osdSeconds = 2.0;
 int g_onStage = 3;
+bool g_restoreOff = false;    // NR was off at launch: switch it back off at the first present
 
 void logf(reshade::log::level lvl, const char *fmt, ...)
 {
@@ -75,7 +87,21 @@ const wchar_t kDefaultIni[] =
     L"; Seconds the text \"NR: on\" / \"NR: off\" stays on the centre screen. 0 = no text.\r\n"
     L"OsdSeconds=2\r\n"
     L"; dlss5-bridge stage= written for \"on\" (3 = NR). Off is always 0.\r\n"
-    L"OnStage=3\r\n";
+    L"OnStage=3\r\n"
+    L"\r\n"
+    L"[antialiasing]\r\n"
+    L"; AMS2's own anti-aliasing, written to graphicsconfigdx11.xml to match NR on/off.\r\n"
+    L"; AMS2 reads it at launch, so after switching NR it applies the next time you start the game.\r\n"
+    L"; These replace what you pick for these four in AMS2's menu. Manage=0 leaves the game's settings alone.\r\n"
+    L"Manage=1\r\n"
+    L"NrOn_SuperSampling=0\r\n"
+    L"NrOn_SmaaFxaa=0\r\n"
+    L"NrOn_Msaa=0\r\n"
+    L"NrOn_TemporalAA=0\r\n"
+    L"NrOff_SuperSampling=3\r\n"
+    L"NrOff_SmaaFxaa=3\r\n"
+    L"NrOff_Msaa=0\r\n"
+    L"NrOff_TemporalAA=0\r\n";
 
 HotkeyDef ReadHotkey(const wchar_t *key, const wchar_t *def, std::string &problems)
 {
@@ -227,6 +253,18 @@ int SetNr(int want)
     return on ? 1 : 0;
 }
 
+// Writes the AA settings for this NR state. 1 changed, 0 already right, -1 failed, -2 not managed.
+int SyncAa(bool nrOn)
+{
+    auto get = [](const wchar_t *key, int def) { return (int)GetPrivateProfileIntW(L"antialiasing", key, def, g_ini.c_str()); };
+    if (g_gfx.empty() || !get(L"Manage", 1))
+        return -2;
+    const aa::Values v = nrOn
+        ? aa::Values{get(L"NrOn_SuperSampling", 0), get(L"NrOn_SmaaFxaa", 0), get(L"NrOn_Msaa", 0), get(L"NrOn_TemporalAA", 0)}
+        : aa::Values{get(L"NrOff_SuperSampling", 3), get(L"NrOff_SmaaFxaa", 3), get(L"NrOff_Msaa", 0), get(L"NrOff_TemporalAA", 0)};
+    return aa::Apply(g_gfx, v);
+}
+
 bool GameInFront(effect_runtime *rt)
 {
     HWND fg = GetForegroundWindow();
@@ -240,18 +278,30 @@ bool GameInFront(effect_runtime *rt)
 void Switch(effect_runtime *rt, int want)
 {
     int r = SetNr(want);
+    int a = r < 0 ? -2 : SyncAa(r == 1);
+    if (a != -2)
+        logf(a < 0 ? reshade::log::level::error : reshade::log::level::info, "AMS2 NR Hotkey: AA settings for NR %s: %s",
+             r ? "on" : "off", a < 0 ? "couldn't write graphicsconfigdx11.xml" : a ? "written, apply at next launch" : "already set");
     if (g_osdSeconds <= 0.0)
         return;
     HWND game = rt ? (HWND)rt->get_hwnd() : nullptr;
     if (!game)
         game = GetForegroundWindow();
-    osd::OsdShow(r == 1 ? L"NR: on" : r == 0 ? L"NR: off" : L"NR: couldn't switch (see ReShade.log)", game,
+    const bool restart = a >= 0 && (r == 1) != g_launchNr;
+    osd::OsdShow(a == -1 ? (r == 1 ? L"NR: on (couldn't change AA settings)" : L"NR: off (couldn't change AA settings)") :
+                 r == 1 ? (restart ? L"NR: on - restart to turn game AA off" : L"NR: on") :
+                 r == 0 ? (restart ? L"NR: off - restart to turn game AA on" : L"NR: off") : L"NR: couldn't switch (see ReShade.log)", game,
                  (UINT)(g_osdSeconds * 1000.0));
 }
 
 void on_reshade_present(effect_runtime *rt)
 {
     ReloadIniIfChanged();
+    if (g_restoreOff)
+    {
+        g_restoreOff = false;
+        SetNr(0);
+    }
     bool t = HotkeyPressed(g_hkToggle, g_downToggle);
     bool on = HotkeyPressed(g_hkOn, g_downOn);
     bool off = HotkeyPressed(g_hkOff, g_downOff);
@@ -275,11 +325,28 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID)
         g_dir.erase(g_dir.find_last_of(L"\\/") + 1);
         g_ini = g_dir + L"ams2-nr-hotkey.ini";
         g_cfg = g_dir + L"dlss5-bridge.cfg";
+        {
+            std::string cfg;
+            size_t vp = 0, vl = 0;
+            g_gfx = aa::ConfigPath();
+            const int stage = ReadFileText(g_cfg, cfg) ? FindStage(cfg, vp, vl) : -1;
+            g_launchNr = stage > 0;
+            if (stage == 0)
+                g_restoreOff = SetNr(1) == 1;
+        }
         reshade::register_event<reshade::addon_event::reshade_present>(on_reshade_present);
         break;
     }
     case DLL_PROCESS_DETACH:
         reshade::unregister_addon(mod);
+        {
+            // Again at exit, in case AMS2 saved its own settings after the last switch.
+            std::string cfg;
+            size_t vp = 0, vl = 0;
+            const int stage = ReadFileText(g_cfg, cfg) ? FindStage(cfg, vp, vl) : -1;
+            if (stage >= 0)
+                SyncAa(stage > 0 && !g_restoreOff);
+        }
         break;
     }
     return TRUE;
